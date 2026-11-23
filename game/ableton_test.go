@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -153,6 +154,69 @@ func TestAbletonIPv6Address(t *testing.T) {
 		t.Fatalf("OscSend: %v", err)
 	}
 	expectOSC(t, conn, []byte("/live/scene/fire\x00\x00\x00\x00,i\x00\x00\x00\x00\x00\x01"))
+}
+
+// --ableton with the unspecified address for its host means the Ableton on
+// this machine, on every system: messages go to the loopback address of
+// the same kind, on the port that was given, and one that is sent arrives
+// at a socket listening there. That holds for a host name for the address
+// too, where there is one: see unspecifiedName. The log says once what is
+// used in place of what was given, and says nothing of the kind for
+// another host. A start without a logger works the same.
+func TestAbletonUnspecifiedHostIsThisMachine(t *testing.T) {
+	lo4, lo6 := net.ParseIP("127.0.0.1"), net.ParseIP("::1")
+	cases := []struct {
+		name    string
+		host    string
+		want    net.IP
+		wantLog []string
+	}{
+		{"0.0.0.0", "0.0.0.0", lo4, []string{"flag=--ableton given=0.0.0.0 used=127.0.0.1"}},
+		{"0.0.0.0 written as an IPv6 address", "::ffff:0.0.0.0", lo4, []string{"flag=--ableton given=0.0.0.0 used=127.0.0.1"}},
+		{"::", "::", lo6, []string{"flag=--ableton given=:: used=::1"}},
+		{"a host name for 0.0.0.0", unspecifiedName, lo4, []string{"flag=--ableton given=0.0.0.0 used=127.0.0.1"}},
+		{"127.0.0.1", "127.0.0.1", lo4, nil},
+		{"::1", "::1", lo6, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if c.host == unspecifiedName {
+				skipUnlessNamed(t)
+			}
+			listener := listenLoopbackOf(t, c.want)
+			port := strconv.Itoa(listener.LocalAddr().(*net.UDPAddr).Port)
+			dest := net.JoinHostPort(c.host, port)
+			want := net.JoinHostPort(c.want.String(), port)
+
+			for _, logged := range []bool{true, false} {
+				var log bytes.Buffer
+				cfg := &config.Config{AbletonDest: dest}
+				if logged {
+					cfg.Logger = slog.New(slog.NewTextHandler(&log, nil))
+				}
+				a, err := InitAbleton(cfg)
+				if err != nil {
+					t.Fatalf("logger %v: InitAbleton(%q): %v", logged, dest, err)
+				}
+				t.Cleanup(func() { a.OscClient.Close() })
+
+				if got := a.OscClient.dest.String(); got != want {
+					t.Errorf("logger %v: messages go to %s, want %s", logged, got, want)
+				}
+				if err := a.OscSend("/live/scene/fire", 7); err != nil {
+					t.Fatalf("logger %v: OscSend: %v", logged, err)
+				}
+				expectOSC(t, listener, []byte("/live/scene/fire\x00\x00\x00\x00,i\x00\x00\x00\x00\x00\x07"))
+
+				if logged {
+					expectThisMachineLog(t, log.String(), c.wantLog...)
+				}
+				if cfg.AbletonDest != dest {
+					t.Errorf("logger %v: the configuration was changed: --ableton is now %q, was %q", logged, cfg.AbletonDest, dest)
+				}
+			}
+		})
+	}
 }
 
 // With an empty address Ableton is disabled: there is nothing to send

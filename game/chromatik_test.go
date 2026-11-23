@@ -17,8 +17,9 @@ import (
 // helpers_test.go.
 const testArtNetPort = 6454
 
-// chromatikConfig returns just enough configuration for InitChromatik. No
-// test here sends OSC; the OSC destination only has to be well formed.
+// chromatikConfig returns just enough configuration for InitChromatik. The
+// OSC destination only has to be well formed: a test that sends OSC sets
+// its own.
 func chromatikConfig(listenSubnet string, dest net.IP) *config.Config {
 	return &config.Config{
 		ArtNetDest:   dest,
@@ -97,8 +98,7 @@ func hasAddress(ip net.IP) bool {
 // expectSameMachine pins what InitChromatik does when the destination is on
 // this machine, where the Art-Net port is Chromatik's to listen on and the
 // game must keep off it, as it does everywhere: the socket is bound
-// to wantLocal (any address, if that is nil: for the unspecified address
-// systems differ) and a port the system picked, never the Art-Net port, frames
+// to wantLocal and a port the system picked, never the Art-Net port, frames
 // are addressed to the Art-Net port of dest, and none of it is worth a
 // warning. A frame sent with ArtNetSend must then arrive at a stand-in for
 // Chromatik, a socket that has the Art-Net port on every address.
@@ -111,6 +111,15 @@ func hasAddress(ip net.IP) bool {
 // skipped: no stand-in can be put there.
 func expectSameMachine(t *testing.T, listenSubnet string, dest, wantLocal net.IP) {
 	t.Helper()
+	expectSentTo(t, listenSubnet, dest, dest, wantLocal)
+}
+
+// expectSentTo is expectSameMachine for a --chromatik address, given, whose
+// frames are addressed to sentTo. The two differ only when given is the
+// unspecified address, and then the log must say so: see
+// expectThisMachineLog. When they are the same it must not.
+func expectSentTo(t *testing.T, listenSubnet string, given, sentTo, wantLocal net.IP) {
+	t.Helper()
 	for _, gameFirst := range []bool{false, true} {
 		order := "Chromatik first"
 		if gameFirst {
@@ -120,8 +129,8 @@ func expectSameMachine(t *testing.T, listenSubnet string, dest, wantLocal net.IP
 		if listenSubnet != "" {
 			listen = "--listen " + listenSubnet
 		}
-		t.Run(fmt.Sprintf("%s, to %v, %s", listen, dest, order), func(t *testing.T) {
-			standIn, err := listenAsChromatik(dest)
+		t.Run(fmt.Sprintf("%s, to %v, %s", listen, given, order), func(t *testing.T) {
+			standIn, err := listenAsChromatik(sentTo)
 			if err != nil {
 				t.Skipf("cannot take port %d to stand in for Chromatik: %v", testArtNetPort, err)
 			}
@@ -134,7 +143,7 @@ func expectSameMachine(t *testing.T, listenSubnet string, dest, wantLocal net.IP
 			}
 
 			var log bytes.Buffer
-			cfg := chromatikConfig(listenSubnet, dest)
+			cfg := chromatikConfig(listenSubnet, given)
 			cfg.Logger = slog.New(slog.NewTextHandler(&log, nil))
 			chromatik, err := initChromatikForTest(t, cfg)
 			if err != nil {
@@ -142,11 +151,11 @@ func expectSameMachine(t *testing.T, listenSubnet string, dest, wantLocal net.IP
 			}
 
 			local := chromatik.ArtNetConnection.LocalAddr().(*net.UDPAddr)
-			if (wantLocal != nil && !local.IP.Equal(wantLocal)) || local.Port == 0 || local.Port == testArtNetPort {
+			if !local.IP.Equal(wantLocal) || local.Port == 0 || local.Port == testArtNetPort {
 				t.Errorf("the socket is bound to %v, want %v and a port of its own, not %d", local, wantLocal, testArtNetPort)
 			}
-			if node := chromatik.ArtNetNode; !node.IP.Equal(dest) || node.Port != testArtNetPort {
-				t.Errorf("frames are addressed to %v, want %v port %d", node, dest, testArtNetPort)
+			if node := chromatik.ArtNetNode; !node.IP.Equal(sentTo) || node.Port != testArtNetPort {
+				t.Errorf("frames are addressed to %v, want %v port %d", node, sentTo, testArtNetPort)
 			}
 			if strings.Contains(log.String(), "level=WARN") {
 				t.Errorf("a warning was logged for the normal case; the log is %q", log.String())
@@ -154,20 +163,24 @@ func expectSameMachine(t *testing.T, listenSubnet string, dest, wantLocal net.IP
 			if !strings.Contains(log.String(), "from="+local.String()) {
 				t.Errorf("the log does not show the socket's address %v; the log is %q", local, log.String())
 			}
+			if given.Equal(sentTo) {
+				expectThisMachineLog(t, log.String())
+			} else {
+				expectThisMachineLog(t, log.String(), fmt.Sprintf("flag=--chromatik given=%v used=%v", given, sentTo))
+			}
 
 			if gameFirst {
-				standIn, err = listenAsChromatik(dest)
+				standIn, err = listenAsChromatik(sentTo)
 				if err != nil {
 					t.Fatalf("with the game running, Chromatik cannot take port %d: %v", testArtNetPort, err)
 				}
 				t.Cleanup(func() { standIn.Close() })
 			}
 
-			// What a send to the unspecified address does differs between
-			// systems, and a send to an address this machine does not
-			// have arrives nowhere. For those only the addresses are
+			// A send to an address this machine does not have arrives
+			// nowhere. For such an address only the addresses are
 			// checked.
-			if dest.IsUnspecified() || !hasAddress(dest) {
+			if !hasAddress(sentTo) {
 				return
 			}
 			if _, err := chromatik.ArtNetSend([]byte("frame")); err != nil {
@@ -282,10 +295,12 @@ func TestInitChromatikRejectsLoopbackListenWithRemoteDestination(t *testing.T) {
 
 // A loopback --listen subnet is fine when Chromatik is on this machine,
 // whichever of the machine's addresses it is given by: loopback, the
-// unspecified address or one of the machine's other addresses. Each of
-// them leaves the Art-Net port to Chromatik.
+// unspecified address, which is sent to as 127.0.0.1, or one of the
+// machine's other addresses. Each of them leaves the Art-Net port to
+// Chromatik.
 func TestInitChromatikAcceptsLoopbackListenWithLocalDestination(t *testing.T) {
-	dests := []net.IP{net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 2), net.IPv4zero}
+	expectSentTo(t, "127.0.0.1/24", net.IPv4zero, net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 1))
+	dests := []net.IP{net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 2)}
 	for _, own := range ownAddresses(t) {
 		if own.To4() == nil {
 			continue
@@ -379,9 +394,9 @@ func TestInitChromatikIPv6Loopback(t *testing.T) {
 // game's own.
 func TestInitChromatikWithoutListenSubnet(t *testing.T) {
 	expectSameMachine(t, "", net.ParseIP("::ffff:127.0.0.1"), net.IPv4(127, 0, 0, 1))
-	// The unspecified address is this machine as well. Which address the
-	// system sends from to reach it is its own business.
-	expectSameMachine(t, "", net.IPv4zero, nil)
+	// The unspecified address is this machine as well: frames for it go
+	// to 127.0.0.1, and so they come from there too.
+	expectSentTo(t, "", net.IPv4zero, net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 1))
 	if hasIPv6Loopback(t) {
 		expectSameMachine(t, "", net.IPv6loopback, net.IPv6loopback)
 	}
@@ -398,7 +413,7 @@ func TestInitChromatikWithoutListenSubnet(t *testing.T) {
 // such as one with only loopback, the test is skipped.
 func TestInitChromatikWithoutListenSubnetRemoteDestination(t *testing.T) {
 	dest := net.IPv4(192, 0, 2, 1)
-	from, err := localAddrFor(dest)
+	from, err := localAddrFor(dest, chromatikNamed(dest, dest))
 	if err != nil {
 		t.Skipf("this machine has no route to %v: %v", dest, err)
 	}
@@ -505,7 +520,7 @@ func TestLocalAddrForOwnAddresses(t *testing.T) {
 			continue
 		}
 		tried++
-		got, err := localAddrFor(ipnet.IP)
+		got, err := localAddrFor(ipnet.IP, chromatikNamed(ipnet.IP, ipnet.IP))
 		if err != nil {
 			t.Errorf("localAddrFor(%v): %v", ipnet.IP, err)
 			continue
@@ -528,7 +543,8 @@ func TestLocalAddrForUnreachable(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fe80::1 is not unreachable on Windows")
 	}
-	_, err := localAddrFor(net.ParseIP("fe80::1"))
+	dest := net.ParseIP("fe80::1")
+	_, err := localAddrFor(dest, chromatikNamed(dest, dest))
 	if err == nil {
 		t.Fatal("localAddrFor(fe80::1) succeeded")
 	}

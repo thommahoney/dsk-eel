@@ -23,6 +23,15 @@ func InitChromatik(c *config.Config) (*Chromatik, error) {
 	if c.ArtNetDest.To16() == nil {
 		return nil, fmt.Errorf("invalid Chromatik address %q (set with --chromatik)", c.ArtNetDest.String())
 	}
+	// The unspecified address stands for this machine: see thisMachineFor.
+	// Everything below goes by dest, the address frames are sent to, and
+	// c is left as it was given. The log says so before anything can be
+	// refused, and a refusal names both addresses.
+	dest, replaced := thisMachineFor(c.ArtNetDest)
+	if replaced {
+		logThisMachine(c.Logger, "--chromatik", c.ArtNetDest, dest)
+	}
+	named := chromatikNamed(c.ArtNetDest, dest)
 
 	// The local address the Art-Net socket is bound to decides which
 	// interface frames leave from. Without --listen it is the address the
@@ -30,7 +39,7 @@ func InitChromatik(c *config.Config) (*Chromatik, error) {
 	var ip net.IP
 	if c.ListenSubnet == "" {
 		var err error
-		ip, err = localAddrFor(c.ArtNetDest)
+		ip, err = localAddrFor(dest, named)
 		if err != nil {
 			return nil, err
 		}
@@ -46,15 +55,15 @@ func InitChromatik(c *config.Config) (*Chromatik, error) {
 		// A socket bound to a loopback address can only send to this
 		// machine. To anywhere else every send would fail, and Draw does
 		// not report failed sends, so that pairing is refused here.
-		if ip.IsLoopback() && !onThisMachine(c.ArtNetDest, addrs) {
-			return nil, fmt.Errorf("the local address %s (the one in the listen subnet %s, set with --listen) is a loopback address and cannot send to the Chromatik address %s (set with --chromatik), which is not on this machine; leave --listen out, or give the subnet of the network Chromatik is on",
-				ip, c.ListenSubnet, c.ArtNetDest)
+		if ip.IsLoopback() && !onThisMachine(dest, addrs) {
+			return nil, fmt.Errorf("the local address %s (the one in the listen subnet %s, set with --listen) is a loopback address and cannot send to the Chromatik address %s, which is not on this machine; leave --listen out, or give the subnet of the network Chromatik is on",
+				ip, c.ListenSubnet, named)
 		}
 		// On Windows it cannot send to this machine's other addresses
 		// either, and that is refused for the same reason.
-		if ip.IsLoopback() && !loopbackReachesOwnAddresses && !c.ArtNetDest.IsLoopback() && !c.ArtNetDest.IsUnspecified() {
-			return nil, fmt.Errorf("the local address %s (the one in the listen subnet %s, set with --listen) is a loopback address, and on this system it cannot send to the Chromatik address %s (set with --chromatik) although that is this machine's own; leave --listen out",
-				ip, c.ListenSubnet, c.ArtNetDest)
+		if ip.IsLoopback() && !loopbackReachesOwnAddresses && !dest.IsLoopback() {
+			return nil, fmt.Errorf("the local address %s (the one in the listen subnet %s, set with --listen) is a loopback address, and on this system it cannot send to the Chromatik address %s although that is this machine's own; leave --listen out",
+				ip, c.ListenSubnet, named)
 		}
 	}
 
@@ -63,12 +72,12 @@ func InitChromatik(c *config.Config) (*Chromatik, error) {
 	// report failed sends, so a mix is refused here as well. It can only
 	// happen with --listen: an address chosen from the route to the
 	// destination is of the destination's kind.
-	if (ip.To4() == nil) != (c.ArtNetDest.To4() == nil) {
-		return nil, fmt.Errorf("the Chromatik address %s (set with --chromatik) and the local address %s (the one in the listen subnet %s, set with --listen) must both be IPv4 or both be IPv6",
-			c.ArtNetDest, ip, c.ListenSubnet)
+	if (ip.To4() == nil) != (dest.To4() == nil) {
+		return nil, fmt.Errorf("the Chromatik address %s and the local address %s (the one in the listen subnet %s, set with --listen) must both be IPv4 or both be IPv6",
+			named, ip, c.ListenSubnet)
 	}
 
-	node := &net.UDPAddr{IP: c.ArtNetDest, Port: artnetPort}
+	node := &net.UDPAddr{IP: dest, Port: artnetPort}
 
 	// Frames go to the Art-Net port and come from a port the system
 	// picks. The Art-Net port belongs to whoever listens for Art-Net, and
@@ -88,7 +97,7 @@ func InitChromatik(c *config.Config) (*Chromatik, error) {
 	// --osc-dest says otherwise.
 	oscHost := c.OscDest
 	if oscHost == "" {
-		oscHost = c.ArtNetDest.String()
+		oscHost = dest.String()
 	}
 	oscDest := net.JoinHostPort(oscHost, strconv.Itoa(c.OscPort))
 	oscClient, err := NewOscClient(oscDest)
@@ -96,6 +105,7 @@ func InitChromatik(c *config.Config) (*Chromatik, error) {
 		conn.Close()
 		return nil, fmt.Errorf("invalid OSC destination %q (--osc-dest, --osc-port): %s", oscDest, err)
 	}
+	oscClient.logThisMachine(c.Logger, "--osc-dest")
 
 	return &Chromatik{ArtNetConnection: conn, ArtNetNode: node, OscClient: oscClient}, nil
 }
@@ -104,21 +114,22 @@ func InitChromatik(c *config.Config) (*Chromatik, error) {
 // dest: the address of the interface its routes choose for dest, or dest
 // itself when dest is one of this machine's own addresses. It finds out by
 // connecting a UDP socket, which looks up the route and sends nothing.
-func localAddrFor(dest net.IP) (net.IP, error) {
+// named is how an error names dest: see chromatikNamed.
+func localAddrFor(dest net.IP, named string) (net.IP, error) {
 	conn, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: dest, Port: artnetPort})
 	if err != nil {
-		return nil, fmt.Errorf("cannot find a local address to reach the Chromatik address %s (set with --chromatik); if the network is up, name the local subnet with --listen: %w", dest, err)
+		return nil, fmt.Errorf("cannot find a local address to reach the Chromatik address %s; if the network is up, name the local subnet with --listen: %w", named, err)
 	}
 	defer conn.Close()
 	return conn.LocalAddr().(*net.UDPAddr).IP, nil
 }
 
 // onThisMachine reports whether a datagram sent to dest stays on this
-// machine: dest is a loopback address, the unspecified address (which the
-// system treats as this machine) or one of addrs, the machine's own
-// addresses as net.InterfaceAddrs returns them.
+// machine: dest is a loopback address or one of addrs, the machine's own
+// addresses as net.InterfaceAddrs returns them. The unspecified address is
+// not asked about: InitChromatik has put a loopback address in its place.
 func onThisMachine(dest net.IP, addrs []net.Addr) bool {
-	if dest.IsLoopback() || dest.IsUnspecified() {
+	if dest.IsLoopback() {
 		return true
 	}
 	for _, addr := range addrs {
