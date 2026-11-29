@@ -26,6 +26,7 @@ func InitAbleton(c *config.Config) (*Ableton, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid Ableton address %q (--ableton): %s", c.AbletonDest, err)
 	}
+	client.logThisMachine(c.Logger, "--ableton")
 
 	return &Ableton{OscClient: client, Logger: c.Logger}, nil
 }

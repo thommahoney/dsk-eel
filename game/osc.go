@@ -3,6 +3,7 @@ package game
 import (
 	"encoding/binary"
 	"fmt"
+	"log/slog"
 	"math"
 	"net"
 	"net/netip"
@@ -24,10 +25,18 @@ const oscMaxMessage = 128
 type OscClient struct {
 	conn *net.UDPConn
 	dest netip.AddrPort
+	// given is the unspecified address the destination was given as,
+	// when dest is the loopback address sent to in its place. Otherwise
+	// it is the zero Addr.
+	given netip.Addr
 }
 
 // NewOscClient returns a client that sends to hostport, a "host:port" with
 // a port from 1 to 65535. A host name is looked up here and never again.
+// A host that is the unspecified address, or a name for it, is sent to as
+// this machine's loopback address: see thisMachineFor. A name that stands
+// for :: alone is 0.0.0.0 by the time the net package has resolved it, and
+// so is sent to as 127.0.0.1.
 func NewOscClient(hostport string) (*OscClient, error) {
 	host, portText, err := net.SplitHostPort(hostport)
 	if err != nil {
@@ -50,6 +59,12 @@ func NewOscClient(hostport string) (*OscClient, error) {
 	if !dest.IsValid() {
 		return nil, fmt.Errorf("the host resolved to no usable address")
 	}
+	var given netip.Addr
+	if ip, replaced := thisMachineFor(dest.Addr().AsSlice()); replaced {
+		loopback, _ := netip.AddrFromSlice(ip)
+		given = dest.Addr()
+		dest = netip.AddrPortFrom(loopback.Unmap(), dest.Port())
+	}
 
 	// The socket is not connected to the destination. A connected UDP
 	// socket remembers that the destination refused an earlier packet and
@@ -64,7 +79,16 @@ func NewOscClient(hostport string) (*OscClient, error) {
 		return nil, fmt.Errorf("cannot open a UDP socket: %s", err)
 	}
 
-	return &OscClient{conn: conn, dest: dest}, nil
+	return &OscClient{conn: conn, dest: dest, given: given}, nil
+}
+
+// logThisMachine says in the log, if the destination set with flag was
+// given as the unspecified address, which address is sent to in its
+// place. logger may be nil.
+func (c *OscClient) logThisMachine(logger *slog.Logger, flag string) {
+	if c.given.IsValid() {
+		logThisMachine(logger, flag, c.given, c.dest.Addr())
+	}
 }
 
 // Close closes the socket. Sends fail after that.
